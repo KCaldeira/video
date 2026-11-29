@@ -174,6 +174,15 @@ TRUE_PEAK_OVERSAMPLE = 4
 # does not see an artificial edge. Far longer than the filter itself needs.
 TRUE_PEAK_OVERLAP = 1024
 
+# The input counts as clipped where one channel holds at least this many
+# consecutive samples at full scale. A single full-scale sample can be a real
+# peak from a limiter set to 0 dBFS; a limiter cannot hold several in a row,
+# but cutting off a signal that went over full scale does.
+CLIP_RUN_SAMPLES = 3
+
+# Bits per sample of the integer subtypes, which fix where full scale is.
+INTEGER_BITS = {"PCM_S8": 8, "PCM_U8": 8, "PCM_16": 16, "PCM_24": 24, "PCM_32": 32}
+
 
 def k_weighting_sos(sample_rate):
     """Second-order sections for the BS.1770 K-weighting filter."""
@@ -243,6 +252,110 @@ def measure_block_power(path, hop_frames):
     if np.any(counts == 0):
         raise ValueError("internal error: empty loudness bin")
     return power_sum / counts, info
+
+
+def check_clipping(path):
+    """
+    Look for clipping in the input, and in a float input for samples above
+    full scale.
+
+    Clipping is a run of CLIP_RUN_SAMPLES or more consecutive samples in one
+    channel sitting exactly at full scale. That is what an integer file holds
+    when the signal written to it went over 0 dBFS. For an integer subtype,
+    full scale is the largest positive code or the most negative one. For a
+    float subtype it is exactly +-1.0, where something upstream cut the signal
+    off. A float file can also hold samples above 1.0. Those are not clipped
+    in the file, but the same mix written as an integer file would be, so they
+    are counted separately.
+
+    Returns a dict, or None for a subtype with no defined full scale (lossy
+    codecs and other encodings).
+    """
+    info = sf.info(path)
+    if info.subtype in INTEGER_BITS:
+        half = 2.0 ** (INTEGER_BITS[info.subtype] - 1)
+        # Read as float, the largest positive code is (half - 1) / half and
+        # the most negative is -1.0.
+        full_scale = (half - 1.0) / half
+    elif info.subtype in FLOAT_SUBTYPES:
+        full_scale = 1.0
+    else:
+        return None
+
+    at_full_scale = [[] for _ in range(info.channels)]
+    over_count = 0
+    peak = 0.0
+    offset = 0
+    handle = sf.SoundFile(path)
+    for block in handle.blocks(blocksize=READ_BLOCK_FRAMES, dtype="float64", always_2d=True):
+        magnitude = np.abs(block)
+        if info.subtype in FLOAT_SUBTYPES:
+            hits = magnitude == full_scale
+            over_count += int(np.count_nonzero(magnitude > full_scale))
+        else:
+            hits = magnitude >= full_scale
+        for channel in range(info.channels):
+            at_full_scale[channel].append(np.flatnonzero(hits[:, channel]) + offset)
+        peak = max(peak, float(magnitude.max()))
+        offset += len(block)
+    handle.close()
+
+    # Runs of consecutive sample indices, per channel. Collecting the indices
+    # first lets a run cross a block boundary without any bookkeeping.
+    run_starts, run_lengths = [], []
+    for indices in at_full_scale:
+        indices = np.concatenate(indices)
+        if len(indices) == 0:
+            continue
+        breaks = np.flatnonzero(np.diff(indices) != 1) + 1
+        run_starts.append(indices[np.concatenate([[0], breaks])])
+        run_lengths.append(np.diff(np.concatenate([[0], breaks, [len(indices)]])))
+    starts = np.concatenate(run_starts) if run_starts else np.zeros(0, dtype=np.int64)
+    lengths = np.concatenate(run_lengths) if run_lengths else np.zeros(0, dtype=np.int64)
+    clipped = lengths >= CLIP_RUN_SAMPLES
+    starts, lengths = starts[clipped], lengths[clipped]
+
+    minutes = np.unique(starts // (60 * info.samplerate))
+    return {
+        "runs": int(len(lengths)),
+        "samples": int(lengths.sum()),
+        "longest_run_samples": int(lengths.max()) if len(lengths) else 0,
+        "first_s": float(starts.min() / info.samplerate) if len(starts) else None,
+        "minutes_affected": int(len(minutes)),
+        "minutes_total": int(np.ceil(info.frames / (60 * info.samplerate))),
+        "samples_over_full_scale": over_count,
+        "sample_peak_dbfs": float(20.0 * np.log10(max(peak, 1e-30))),
+        "samplerate": info.samplerate,
+    }
+
+
+def describe_clipping(clip):
+    """Terminal lines for the result of check_clipping."""
+    if clip is None:
+        return ["  clipping check: not available for this format"]
+    lines = []
+    if clip["runs"]:
+        longest = clip["longest_run_samples"]
+        lines += [
+            f"  WARNING: THE INPUT IS CLIPPED. {clip['runs']} runs of "
+            f"{CLIP_RUN_SAMPLES}+ samples at full scale ({clip['samples']} samples),",
+            f"    longest {longest} samples ({1000.0 * longest / clip['samplerate']:.1f} ms), "
+            f"in {clip['minutes_affected']} of {clip['minutes_total']} minutes, "
+            f"first at {format_minutes(clip['first_s'])}.",
+            "    Leveling turns the clipped peaks down but cannot restore them.",
+            "    Look for gain added after the limiter (e.g. the output fader) and export again.",
+        ]
+    if clip["samples_over_full_scale"]:
+        lines += [
+            f"  NOTE: {clip['samples_over_full_scale']} samples above 0 dBFS "
+            f"(sample peak {clip['sample_peak_dbfs']:+.2f} dBFS).",
+            "    This float file holds them without clipping and the makeup brings them down,",
+            "    but an integer export of the same mix would clip. If a limiter should have",
+            "    caught them, look for gain added after it.",
+        ]
+    if not lines:
+        lines = [f"  no clipping (no run of {CLIP_RUN_SAMPLES}+ samples at full scale)"]
+    return lines
 
 
 def momentary_loudness(mean_square, blocks_per_window):
@@ -333,10 +446,19 @@ def measure_bin_peaks(path, point_times, point_gain_linear, hop_frames, n_bins, 
         raise ValueError(f"unknown peak mode: {mode!r}")
 
     handle = sf.SoundFile(path)
-    tail = np.zeros((TRUE_PEAK_OVERLAP, handle.channels))
     offset = 0
     source_peaks = np.zeros(n_bins)
     leveled_peaks = np.zeros(n_bins)
+
+    # True-peak mode oversamples chunk by chunk, and the oversampling filter
+    # rings wherever a chunk is cut off. So every sample is measured only with
+    # TRUE_PEAK_OVERLAP samples of real audio on both sides: each chunk is
+    # context (already measured), pending (read but held back from the last
+    # chunk) and the new block, and its last TRUE_PEAK_OVERLAP samples are
+    # held back in turn. Silence before the file and after its last sample is
+    # the file's real edge, so it is measured against as is.
+    context = np.zeros((TRUE_PEAK_OVERLAP, handle.channels))
+    pending = np.zeros((0, handle.channels))
 
     for block in handle.blocks(blocksize=READ_BLOCK_FRAMES, dtype="float64", always_2d=True):
         if mode == "sample":
@@ -346,18 +468,31 @@ def measure_bin_peaks(path, point_times, point_gain_linear, hop_frames, n_bins, 
             leveled = block * gain[:, None]
             first_index, bin_size = offset, hop_frames
         else:
-            chunk = np.concatenate([tail, block])
-            times = (np.arange(len(chunk)) + offset - len(tail)) / handle.samplerate
+            last = offset + len(block) == handle.frames
+            chunk = np.concatenate([context, pending, block])
+            measured_from = len(context)
+            measured_to = len(chunk) if last else len(chunk) - TRUE_PEAK_OVERLAP
+            # File index of the first pending sample, the first one measured here.
+            first_measured = offset - len(pending)
+            chunk_start = first_measured - len(context)
+            times = (np.arange(len(chunk)) + chunk_start) / handle.samplerate
             gain = np.interp(times, point_times, point_gain_linear)
-            interior = len(tail) * TRUE_PEAK_OVERSAMPLE
-            source = resample_poly(chunk, TRUE_PEAK_OVERSAMPLE, 1, axis=0)[interior:]
-            leveled = resample_poly(chunk * gain[:, None], TRUE_PEAK_OVERSAMPLE, 1, axis=0)[interior:]
-            first_index = offset * TRUE_PEAK_OVERSAMPLE
+            keep = slice(measured_from * TRUE_PEAK_OVERSAMPLE, measured_to * TRUE_PEAK_OVERSAMPLE)
+            source = resample_poly(chunk, TRUE_PEAK_OVERSAMPLE, 1, axis=0)[keep]
+            leveled = resample_poly(chunk * gain[:, None], TRUE_PEAK_OVERSAMPLE, 1, axis=0)[keep]
+            first_index = first_measured * TRUE_PEAK_OVERSAMPLE
             bin_size = hop_frames * TRUE_PEAK_OVERSAMPLE
-            tail = block[-TRUE_PEAK_OVERLAP:]
+            context = chunk[measured_to - TRUE_PEAK_OVERLAP:measured_to]
+            pending = chunk[measured_to:]
         _accumulate_bin_peaks(source_peaks, np.max(np.abs(source), axis=1), first_index, bin_size)
         _accumulate_bin_peaks(leveled_peaks, np.max(np.abs(leveled), axis=1), first_index, bin_size)
         offset += len(block)
+
+    if len(pending):
+        raise ValueError(
+            f"internal error: {len(pending)} samples never measured; the file "
+            f"reports {handle.frames} frames but {offset} were read"
+        )
 
     handle.close()
     return source_peaks, leveled_peaks
@@ -786,6 +921,13 @@ def main():
           f"{' (same as input)' if args.output_format == 'same' else ''}")
     print()
 
+    print("CHECKING THE INPUT FOR CLIPPING")
+    clip = check_clipping(args.input_file)
+    clip_lines = describe_clipping(clip)
+    for line in clip_lines:
+        print(line)
+    print()
+
     print("STEP 1: measuring K-weighted loudness")
     mean_square, info = measure_block_power(args.input_file, hop_frames)
     # Each bin is timed at the centre of the samples it actually holds. The
@@ -990,6 +1132,7 @@ def main():
                 "leveled_peak_dbfs": float(peak_dbfs),
                 "ride_db_min": float(ride_db.min()),
                 "ride_db_max": float(ride_db.max()),
+                "input_clipping": clip,
                 "output_format": args.output_format,
                 "preview_subtype": output_subtype,
                 "n_blocks": int(len(lufs_raw)),
@@ -1012,6 +1155,12 @@ def main():
     if args.points_path_file is not None:
         with open(args.points_path_file, "w") as handle:
             handle.write(points_path + "\n")
+
+    # Repeated at the end, where it is still on screen when the run finishes.
+    if clip is not None and (clip["runs"] or clip["samples_over_full_scale"]):
+        print()
+        for line in clip_lines:
+            print(line)
 
     print("\nDone.")
     return 0

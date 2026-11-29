@@ -1473,6 +1473,42 @@ The same absolute target treats the two files very differently, because they
 sit at different absolute levels. The same fraction treats them consistently,
 deriving a different target for each to do so.
 
+### Clipping Check
+
+Before measuring, every run checks the input for clipping and prints a
+warning, both at the start and again at the end of the run:
+
+```
+CHECKING THE INPUT FOR CLIPPING
+  WARNING: THE INPUT IS CLIPPED. <n> runs of 3+ samples at full scale (<n> samples),
+    longest <n> samples (<t> ms), in <m> of <M> minutes, first at <m:ss.s>.
+```
+
+and, for N60's 32-bit float export:
+
+```
+  NOTE: 550080 samples above 0 dBFS (sample peak +6.43 dBFS).
+```
+
+Clipping is a run of 3 or more consecutive samples in one channel sitting
+exactly at full scale. A limiter can put one sample at full scale but not
+several in a row; cutting off a signal that went over 0 dBFS does. Leveling
+turns clipped peaks down but cannot restore them, so fix the mix and export
+again. A 32-bit float input cannot clip that way, so for float the check
+instead counts samples above 0 dBFS. They do no harm in the float file (the
+makeup brings them down), but a 24-bit export of the same mix would clip.
+The result is in the config JSON as `input_clipping`.
+
+N60 (2026-11-28) shows why this check exists. The limiters sat on a group
+channel feeding the Stereo Out, whose fader was at +6.02 dB. The plugin meters
+read -0.1 dBFS, while the 24-bit export was clipped throughout and a float
+export peaked at +6.4 dBFS. With the fader back at 0 dB, small overs
+(up to +0.34 dBFS) remained, because some tracks went straight to the Stereo
+Out instead of through the group. To find where overs come from, export the
+Stereo Out and the group together (Export Audio Mixdown > Multiple) and
+subtract the two files. Renders can differ from one export to the next, so
+two separate exports cannot be compared that way.
+
 ### Headroom Report
 
 Every run reports how much the result can be turned up before clipping:
