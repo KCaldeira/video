@@ -707,7 +707,12 @@ def main():
 
     print("STEP 1: measuring K-weighted loudness")
     mean_square, info = measure_block_power(args.input_file, hop_frames)
-    times = (np.arange(len(mean_square)) + 0.5) * hop_frames / info.samplerate
+    # Each bin is timed at the centre of the samples it actually holds. The
+    # last bin is usually partial; timing it as a full bin can put it past the
+    # end of the file, after the closing point added in step 4.
+    bin_starts = np.arange(len(mean_square)) * hop_frames
+    bin_ends = np.minimum(bin_starts + hop_frames, info.frames)
+    times = 0.5 * (bin_starts + bin_ends) / info.samplerate
     lufs_raw = momentary_loudness(mean_square, blocks_per_window)
     print(f"  {len(lufs_raw)} blocks, loudness range "
           f"{lufs_raw.min():.1f} to {lufs_raw.max():.1f} LUFS")
