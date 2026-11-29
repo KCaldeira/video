@@ -39,23 +39,24 @@ python=".venv/bin/python"
 out_dir="data/output"
 mkdir -p "$out_dir"
 
-marker="$(mktemp)"
-trap 'rm -f "$marker"' EXIT
+# audio_level_curve.py names its outputs from the settings, so it reports the
+# points file it wrote. (Looking for the newest file instead picks up other
+# runs writing to data/output at the same time.)
+points_path_file="$(mktemp)"
+trap 'rm -f "$points_path_file"' EXIT
 
-nice -n 19 "$python" audio_level_curve.py "$src" "$@"
+nice -n 19 "$python" audio_level_curve.py "$src" "$@" --points-path-file "$points_path_file"
 
-# The run's points file is the only one written since the marker.
-mapfile -t points < <(find "$out_dir" -maxdepth 1 -name '*_gain_points.csv' -newer "$marker")
-if [ "${#points[@]}" -ne 1 ]; then
-    echo "ERROR: expected exactly one new *_gain_points.csv in $out_dir, found ${#points[@]}:" >&2
-    printf '  %s\n' "${points[@]}" >&2
+points="$(cat "$points_path_file")"
+if [ ! -f "$points" ]; then
+    echo "ERROR: audio_level_curve.py reported no points file (got '$points')" >&2
     exit 1
 fi
-prefix="${points[0]%_gain_points.csv}"
+prefix="${points%_gain_points.csv}"
 
 echo
 echo "Packaging DAWproject"
-nice -n 19 "$python" curve_to_dawproject.py "${points[0]}" "$src" --output "$prefix.dawproject"
+nice -n 19 "$python" curve_to_dawproject.py "$points" "$src" --output "$prefix.dawproject"
 
 echo
 echo "Copying to $dest_dir"
@@ -65,5 +66,6 @@ for f in "${prefix}_leveled.wav" "$prefix.dawproject" "${prefix}_plot.png"; do
 done
 echo
 echo "Done. In Cubase: File > Import > Audio File for the _leveled.wav, which is"
-echo "finished (ride plus makeup gain). Or File > Import > DAWproject for the ride"
-echo "as editable automation; that one still needs the clip gain reported above."
+echo "finished (ride plus makeup gain, nothing more to do). Or File > Import >"
+echo "DAWproject for the ride as editable automation on the original audio; only"
+echo "that one needs the clip gain reported in step 5."

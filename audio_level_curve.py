@@ -30,6 +30,7 @@ import sys
 
 import numpy as np
 import soundfile as sf
+from scipy.ndimage import maximum_filter1d
 from scipy.signal import resample_poly, sosfilt, sosfilt_zi
 
 import audio_smoothing
@@ -66,7 +67,8 @@ outputs (written to data/output/, named {input}_{tag}_*):
   ..._gain_points.csv    decimated automation points -- input to stage 2
   ..._leveled.wav        preview render, a WAV at the source rate in the
                          source's sample format (see --output-format)
-  ..._plot.png           loudness before, loudness after, and the gain curve
+  ..._plot.png           loudness before, loudness after, the gain curve, and
+                         the peak level in a sliding window before and after
   ..._config.json        every parameter used for this run
 
 The tag encodes the settings that shape the curve -- mode, target, kernel and
@@ -123,6 +125,12 @@ LOUDNESS_OFFSET_DB = -0.691
 CHANNEL_WEIGHT = 1.0
 
 READ_BLOCK_FRAMES = 1 << 18
+
+# The plot's peak panel shows the loudest peak within a sliding window as wide
+# as the boxcar with the same mean weighting distance as the smoothing (a
+# boxcar's mean weighting distance is a quarter of its width), so the window
+# matches the time scale on which the ride can respond.
+BOXCAR_WIDTH_PER_MEAN_DISTANCE = 4.0
 
 # Default fraction of the audible time spent under volume reduction.
 DEFAULT_TARGET_FRACTION = 0.25
@@ -244,18 +252,19 @@ def momentary_loudness(mean_square, blocks_per_window):
     the number of bins actually covered, so the series is not biased toward
     silence at the start and end.
     """
+    if len(mean_square) < blocks_per_window:
+        raise ValueError(
+            f"the file holds {len(mean_square)} blocks, fewer than one "
+            f"{blocks_per_window}-block analysis window"
+        )
+    # mode="same" gives bin i the window of bins i - n//2 through
+    # i + (n - 1)//2. For odd n that is exactly centered on bin i; for even n
+    # (the default 0.4 s window over 0.1 s bins) whole bins cannot be
+    # centered, and the window sits half a bin early.
     kernel = np.ones(blocks_per_window)
-    padded = np.concatenate(
-        [np.zeros(blocks_per_window), mean_square, np.zeros(blocks_per_window)]
-    )
-    ones = np.concatenate(
-        [np.zeros(blocks_per_window), np.ones(len(mean_square)), np.zeros(blocks_per_window)]
-    )
-    start = blocks_per_window + (blocks_per_window - 1) // 2 - (blocks_per_window - 1)
-    total = np.convolve(padded, kernel, mode="full")[start : start + len(mean_square)]
-    count = np.convolve(ones, kernel, mode="full")[start : start + len(mean_square)]
-
-    mean = np.where(count > 0, total / np.maximum(count, 1.0), 0.0)
+    total = np.convolve(mean_square, kernel, mode="same")
+    count = np.convolve(np.ones(len(mean_square)), kernel, mode="same")
+    mean = total / count
     with np.errstate(divide="ignore"):
         return LOUDNESS_OFFSET_DB + 10.0 * np.log10(np.maximum(mean, 1e-30))
 
@@ -288,10 +297,25 @@ def douglas_peucker(times, values, tolerance):
     return np.flatnonzero(keep)
 
 
-def measure_leveled_peak(path, point_times, point_gain_linear, mode="true"):
+def _accumulate_bin_peaks(bin_peaks, values, first_index, bin_size):
     """
-    Peak of the audio with the gain curve applied, using the same point
-    interpolation as the render.
+    Fold per-sample magnitudes into per-bin maxima. values[k] is global sample
+    first_index + k, and bin b holds global samples [b * bin_size, (b + 1) * bin_size).
+    """
+    first_bin = first_index // bin_size
+    last_bin = (first_index + len(values) - 1) // bin_size
+    edges = np.arange(first_bin, last_bin + 1) * bin_size - first_index
+    edges[0] = 0
+    maxima = np.maximum.reduceat(values, edges)
+    span = slice(first_bin, last_bin + 1)
+    bin_peaks[span] = np.maximum(bin_peaks[span], maxima)
+
+
+def measure_bin_peaks(path, point_times, point_gain_linear, hop_frames, n_bins, mode="true"):
+    """
+    Peak of each hop-sized bin, for the source and for the source with the
+    gain curve applied (using the same point interpolation as the render).
+    The bins are the loudness bins of measure_block_power.
 
     mode="true" reports the inter-sample (true) peak: the signal is oversampled
     by TRUE_PEAK_OVERSAMPLE so that peaks of the reconstructed waveform falling
@@ -300,8 +324,10 @@ def measure_leveled_peak(path, point_times, point_gain_linear, mode="true"):
     mode="sample" reports only the highest sample, which is cheaper.
 
     This is measurement only. Nothing here changes the audio -- the result is
-    reported so the caller knows how much headroom is left, and the
-    oversampled signal is discarded.
+    reported so the caller knows how much headroom is left, and where the
+    loudest peaks are; the oversampled signal is discarded.
+
+    Returns (source_bin_peaks, leveled_bin_peaks), linear.
     """
     if mode not in ("true", "sample"):
         raise ValueError(f"unknown peak mode: {mode!r}")
@@ -309,25 +335,43 @@ def measure_leveled_peak(path, point_times, point_gain_linear, mode="true"):
     handle = sf.SoundFile(path)
     tail = np.zeros((TRUE_PEAK_OVERLAP, handle.channels))
     offset = 0
-    peak = 0.0
+    source_peaks = np.zeros(n_bins)
+    leveled_peaks = np.zeros(n_bins)
 
     for block in handle.blocks(blocksize=READ_BLOCK_FRAMES, dtype="float64", always_2d=True):
         if mode == "sample":
             times = (np.arange(len(block)) + offset) / handle.samplerate
             gain = np.interp(times, point_times, point_gain_linear)
-            peak = max(peak, float(np.max(np.abs(block * gain[:, None]))))
+            source = block
+            leveled = block * gain[:, None]
+            first_index, bin_size = offset, hop_frames
         else:
             chunk = np.concatenate([tail, block])
             times = (np.arange(len(chunk)) + offset - len(tail)) / handle.samplerate
             gain = np.interp(times, point_times, point_gain_linear)
-            upsampled = resample_poly(chunk * gain[:, None], TRUE_PEAK_OVERSAMPLE, 1, axis=0)
-            interior = upsampled[len(tail) * TRUE_PEAK_OVERSAMPLE :]
-            peak = max(peak, float(np.max(np.abs(interior))))
+            interior = len(tail) * TRUE_PEAK_OVERSAMPLE
+            source = resample_poly(chunk, TRUE_PEAK_OVERSAMPLE, 1, axis=0)[interior:]
+            leveled = resample_poly(chunk * gain[:, None], TRUE_PEAK_OVERSAMPLE, 1, axis=0)[interior:]
+            first_index = offset * TRUE_PEAK_OVERSAMPLE
+            bin_size = hop_frames * TRUE_PEAK_OVERSAMPLE
             tail = block[-TRUE_PEAK_OVERLAP:]
+        _accumulate_bin_peaks(source_peaks, np.max(np.abs(source), axis=1), first_index, bin_size)
+        _accumulate_bin_peaks(leveled_peaks, np.max(np.abs(leveled), axis=1), first_index, bin_size)
         offset += len(block)
 
     handle.close()
-    return peak
+    return source_peaks, leveled_peaks
+
+
+def window_max_db(bin_peaks, window_s, hop_s):
+    """
+    Peak level in dBFS within a centered window of window_s around each bin,
+    rounded to an odd number of bins so the window is symmetric.
+    """
+    half = int(round(0.5 * window_s / hop_s))
+    windowed = maximum_filter1d(bin_peaks, size=2 * half + 1, mode="nearest")
+    with np.errstate(divide="ignore"):
+        return 20.0 * np.log10(windowed)
 
 
 def resolve_output_subtype(output_format, source_subtype):
@@ -393,15 +437,23 @@ def render_preview(path, out_path, point_times, point_gain_linear, subtype):
     return peak
 
 
+def format_minutes(seconds):
+    """m:ss.s, the way a DAW timeline reads."""
+    minutes, rest = divmod(seconds, 60.0)
+    return f"{int(minutes)}:{rest:04.1f}"
+
+
 def write_plot(out_path, times, lufs_raw, lufs_smooth, gain_db, target_lufs,
-               gate_lufs, valid, title, makeup_db=0.0):
+               gate_lufs, valid, title, makeup_db, peak_window_s,
+               source_peak_db, leveled_peak_db, peak_target_dbfs, limiting_time_s,
+               peak_mode):
     import matplotlib
 
     matplotlib.use("Agg")
     import matplotlib.pyplot as plt
 
     minutes = times / 60.0
-    figure, axes = plt.subplots(3, 1, figsize=(14, 9), sharex=True)
+    figure, axes = plt.subplots(4, 1, figsize=(14, 12), sharex=True)
 
     # Scale the loudness axes to the audible material. A single block of
     # digital silence measures around -300 LUFS and would otherwise compress
@@ -438,8 +490,29 @@ def write_plot(out_path, times, lufs_raw, lufs_smooth, gain_db, target_lufs,
                     label=f"target {target_lufs + makeup_db:.1f} LUFS")
     axes[2].set_ylim(low + makeup_db, high + makeup_db)
     axes[2].set_ylabel("resulting loudness (LUFS)")
-    axes[2].set_xlabel("time (minutes)")
     axes[2].legend(loc="lower right", fontsize=8)
+
+    # Peak level within a sliding window, before and after leveling. "After"
+    # includes the makeup, so where it touches the peak ceiling is the passage
+    # that limits how loud the whole file can be made.
+    axes[3].plot(minutes, source_peak_db, lw=1.0, color="0.55", label="source")
+    axes[3].plot(minutes, leveled_peak_db, lw=1.4, color="C0", label="leveled")
+    axes[3].axhline(0.0, color="0.4", lw=0.8)
+    if peak_target_dbfs is not None:
+        axes[3].axhline(peak_target_dbfs, color="C3", ls="--", lw=1.2,
+                        label=f"peak ceiling {peak_target_dbfs:g} dBFS")
+    audible_peaks = np.concatenate([source_peak_db[valid], leveled_peak_db[valid]])
+    peak_low = np.percentile(audible_peaks, 0.5) - 1.0
+    peak_high = max(0.0, audible_peaks.max()) + 1.0
+    axes[3].set_ylim(peak_low, peak_high)
+    axes[3].set_ylabel(f"{peak_mode} peak in\n{peak_window_s:g} s window (dBFS)")
+    axes[3].set_xlabel("time (minutes)")
+
+    for axis in axes:
+        axis.axvline(limiting_time_s / 60.0, color="C3", ls=":", lw=1.0)
+    axes[3].plot([], [], color="C3", ls=":", lw=1.0,
+                 label=f"limiting peak at {format_minutes(limiting_time_s)}")
+    axes[3].legend(loc="lower right", fontsize=8, ncol=2)
 
     for axis in axes:
         axis.grid(alpha=0.25)
@@ -605,6 +678,14 @@ def main():
         help="output directory (default: %(default)s)",
     )
     parser.add_argument(
+        "--points-path-file",
+        metavar="FILE",
+        default=None,
+        help="when the run succeeds, write the path of its *_gain_points.csv "
+        "to FILE, so a calling script (level_dropped.sh) knows which file this "
+        "run made even when other runs write to the same folder",
+    )
+    parser.add_argument(
         "--tag",
         default=None,
         help="suffix distinguishing this run's output files; the default "
@@ -765,12 +846,16 @@ def main():
     print("\nSTEP 5: peak")
     # Measured from the decimated points, so this is the peak of exactly what
     # the DAW envelope will produce, not of a higher-resolution curve.
-    ride_peak = measure_leveled_peak(
-        args.input_file, point_times, 10.0 ** (point_ride_db / 20.0), args.peak_mode
+    source_bin_peaks, ride_bin_peaks = measure_bin_peaks(
+        args.input_file, point_times, 10.0 ** (point_ride_db / 20.0),
+        hop_frames, len(times), args.peak_mode,
     )
+    ride_peak = float(ride_bin_peaks.max())
+    limiting_time_s = float(times[np.argmax(ride_bin_peaks)])
     ride_peak_dbfs = 20.0 * np.log10(max(ride_peak, 1e-30))
     headroom_db = -ride_peak_dbfs
-    print(f"  {args.peak_mode} peak after the ride: {ride_peak_dbfs:+.2f} dBFS")
+    print(f"  {args.peak_mode} peak after the ride: {ride_peak_dbfs:+.2f} dBFS, "
+          f"at {format_minutes(limiting_time_s)} ({limiting_time_s:.1f} s)")
     print(f"  headroom before 0 dBFS: {headroom_db:.2f} dB")
 
     # A single constant, so it shifts the level without changing the shape of
@@ -789,10 +874,11 @@ def main():
 
     if args.makeup == "clip-gain":
         print()
-        print(f"  ==> APPLY {makeup_db:+.2f} dB OF CLIP GAIN IN CUBASE <==")
-        print(f"      the automation curve holds the ride only "
-              f"({gain_db.min():+.2f} to {gain_db.max():+.2f} dB), which fits any fader;")
-        print(f"      with that clip gain the peak lands at {peak_dbfs:+.2f} dBFS")
+        print(f"  makeup gain to bring the peak to {peak_dbfs:+.2f} dBFS: {makeup_db:+.2f} dB")
+        print(f"    _leveled.wav:  already applied, nothing to do")
+        print(f"    .dawproject:   ==> APPLY {makeup_db:+.2f} dB OF CLIP GAIN IN CUBASE <==")
+        print(f"                   its automation holds the ride only "
+              f"({gain_db.min():+.2f} to {gain_db.max():+.2f} dB), which fits any fader")
         print()
     elif args.makeup == "curve":
         print(f"  makeup folded into the curve: {makeup_db:+.2f} dB")
@@ -805,16 +891,29 @@ def main():
         print(f"  no makeup applied; curve range {gain_db.min():+.2f} to "
               f"{gain_db.max():+.2f} dB")
 
+    # Per-block peaks in dBFS. "Leveled" is the finished result, ride plus
+    # makeup, wherever the makeup ends up being applied.
+    with np.errstate(divide="ignore"):
+        source_bin_peak_db = 20.0 * np.log10(source_bin_peaks)
+        leveled_bin_peak_db = 20.0 * np.log10(ride_bin_peaks) + makeup_db
+    peak_window_s = BOXCAR_WIDTH_PER_MEAN_DISTANCE * args.mean_distance
+    source_window_peak_db = window_max_db(source_bin_peaks, peak_window_s, args.block_hop)
+    leveled_window_peak_db = (
+        window_max_db(ride_bin_peaks, peak_window_s, args.block_hop) + makeup_db
+    )
+
     print("\nSTEP 6: writing outputs")
     gain_linear = 10.0 ** (gain_db / 20.0)
     curve_path = os.path.join(output_dir, f"{name_prefix}_gain_curve.csv")
     np.savetxt(
         curve_path,
-        np.column_stack([times, lufs_raw, lufs_smooth, gain_db, gain_linear, valid.astype(int)]),
+        np.column_stack([times, lufs_raw, lufs_smooth, gain_db, gain_linear, valid.astype(int),
+                         source_bin_peak_db, leveled_bin_peak_db]),
         delimiter=",",
-        header="time_s,lufs_raw,lufs_smooth,gain_db,gain_linear,valid",
+        header="time_s,lufs_raw,lufs_smooth,gain_db,gain_linear,valid,"
+               "peak_dbfs_source,peak_dbfs_leveled",
         comments="",
-        fmt=["%.6f", "%.4f", "%.4f", "%.5f", "%.8f", "%d"],
+        fmt=["%.6f", "%.4f", "%.4f", "%.5f", "%.8f", "%d", "%.3f", "%.3f"],
     )
     print(f"  {curve_path}")
 
@@ -836,7 +935,9 @@ def main():
         f"{stem}  |  {args.mode}, target {target_lufs:.1f} LUFS, "
         f"{args.smoothing_method} d={args.mean_distance:g}s"
         + (f", makeup {makeup_db:+.2f} dB" if makeup_db else ""),
-        makeup_db,
+        makeup_db, peak_window_s, source_window_peak_db, leveled_window_peak_db,
+        None if args.makeup == "none" else args.peak_dbfs, limiting_time_s,
+        args.peak_mode,
     )
     print(f"  {plot_path}")
 
@@ -882,6 +983,8 @@ def main():
                     float(makeup_db) if args.makeup == "clip-gain" else 0.0
                 ),
                 "ride_peak_dbfs": float(ride_peak_dbfs),
+                "limiting_peak_time_s": limiting_time_s,
+                "plot_peak_window_s": peak_window_s,
                 "headroom_db": float(headroom_db),
                 "makeup_db": float(makeup_db),
                 "leveled_peak_dbfs": float(peak_dbfs),
@@ -905,6 +1008,10 @@ def main():
             indent=2,
         )
     print(f"  {config_path}")
+
+    if args.points_path_file is not None:
+        with open(args.points_path_file, "w") as handle:
+            handle.write(points_path + "\n")
 
     print("\nDone.")
     return 0

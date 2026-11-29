@@ -153,7 +153,8 @@ analysis files go to `data/output/` as usual, and three files are copied into
   In Cubase, use `File > Import > Audio File`.
 - `<stem>_<tag>.dawproject`: the source audio with the ride as editable
   volume automation. This one still needs the reported clip gain.
-- `<stem>_<tag>_plot.png`: loudness before and after, and the gain curve.
+- `<stem>_<tag>_plot.png`: loudness before and after, the gain curve, and the
+  peak level in a sliding window before and after.
 
 The tag encodes the settings, so the source file is never overwritten. The
 `.bat` uses `--target-fraction 0.5`. For other settings, copy it under another
@@ -1548,10 +1549,10 @@ Written to `data/output/`, named `{input_stem}_{tag}_*`:
 
 | File | Contents |
 |---|---|
-| `..._gain_curve.csv` | full resolution: `time_s,lufs_raw,lufs_smooth,gain_db,gain_linear,valid` |
+| `..._gain_curve.csv` | full resolution: `time_s,lufs_raw,lufs_smooth,gain_db,gain_linear,valid,peak_dbfs_source,peak_dbfs_leveled` (peaks per block; leveled includes makeup) |
 | `..._gain_points.csv` | decimated automation points — **input to stage 2** |
 | `..._leveled.wav` | preview render, WAV at the source rate and (by default) the source's sample format |
-| `..._plot.png` | loudness before, gain curve, loudness after |
+| `..._plot.png` | loudness before, gain curve, loudness after, windowed peak before and after |
 | `..._config.json` | every parameter used for the run |
 | `....dawproject` | stage 2 output |
 
@@ -1631,9 +1632,15 @@ STEP 6: writing outputs
   data/output/N47 2026-09-17-04_cf25_gau2.5_config.json
 ```
 
-**3. Check the plot and listen to the preview.** In `cut-only` mode the bottom
+**3. Check the plot and listen to the preview.** In `cut-only` mode the third
 panel should show the smoothed trace clipped flat at the target where the
-source exceeded it, and untouched below it.
+source exceeded it, and untouched below it. The bottom panel shows the loudest
+peak (true peak by default) within a sliding window, for the source (grey) and
+the finished result including makeup (blue). The window is as wide as the
+boxcar with the same mean weighting distance as the smoothing, so 4 s at
+`--mean-distance 1`. Where the blue trace touches the peak ceiling is the
+passage that limits how loud the file can be made; a dotted red line marks it
+on every panel, and step 5 prints its time.
 
 **4. Package for Cubase:**
 
