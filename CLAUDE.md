@@ -166,9 +166,10 @@ Standard set for a new piece, with tempo and time signature from that piece's
 # Continuous: clip fractions 0.4, 0.1 and 0.025 (evenly spaced by a factor of 4)
 python speed_to_dawproject.py data/input/N57_speed.py --tempo 96 --time-signature 4/4 \
     --clip-fraction 0.4 -o data/output/N57_speed_40.dawproject      # also 0.1 -> _10, 0.025 -> _025
-# Binned: 0.25 0.5 0.25 at 1, 2, 4 and 8 bars (default output names)
+# Binned: 0.25 0.5 0.25 at 1, 2, 4 and 8 bars, all in ONE file (default name
+# N57_speed_s1-2-4-8bar_b25-50-25_lead10ms.dawproject); since 2026-11-30, not four files
 python speed_to_dawproject.py data/input/N57_speed.py --tempo 96 --time-signature 4/4 \
-    --segment-bars 4 --bin-fractions 0.25 0.5 0.25
+    --segment-bars 1 2 4 8 --bin-fractions 0.25 0.5 0.25
 ```
 The `_speed_NN` suffix is the clip fraction's digits after the decimal point.
 0.33 and 0.20 sounded nearly the same; the clip fraction must be below 0.5

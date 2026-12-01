@@ -77,8 +77,15 @@ to an integer. Every change after the first sits
 --lead-ms before its bar line, so Cubase's de-click ramp has finished when a
 note starting on the bar sounds. The first segment starts at time 0.
 
+Several segment lengths (--segment-bars 1 2 4 8) all go into one file, each
+length's tracks together in the order given ("Sp 1 ..." first, then
+"Sp 2 ..."). Every track then shares one point list, holding a step at every
+change time of any length, so a track gets two equal points where only some
+other length changes. The default name joins the lengths:
+N60_speed_s1-2-4-8bar_b25-50-25_lead10ms.dawproject.
+
 A segments CSV beside the .dawproject records each segment's times, median
-percentile and bins.
+percentile and bins, one block of rows per segment length.
 
 With --midi-in, a MIDI file exported from Cubase is split the same way: each
 track with notes becomes one track per bin track, named "<track> <bin track>",
@@ -87,7 +94,8 @@ never moved or shortened, so they ring to their natural end. A note's segment
 is decided by its start snapped to the nearest --grid step, so a note played
 up to half a step early still counts as on the bar line. Notes starting after
 the video ends, and zero-length notes, are dropped. The file must have the same single tempo and time
-signature as --tempo and --time-signature.
+signature as --tempo and --time-signature. With several segment lengths the
+MIDI output holds every length's tracks, in the same order.
 
 Cubase will not accept automation on a group channel, so -- exactly as in
 write_dawproject.py -- each series is an audio track carrying the
@@ -97,6 +105,8 @@ Usage:
     python speed_to_dawproject.py data/input/N50_speed.py --tempo 108
     python speed_to_dawproject.py data/input/N50_speed.py --tempo 108 \
         --segment-bars 4 --bin-fractions 0.5 0.2 0.3
+    python speed_to_dawproject.py data/input/N60_speed.py --tempo 82 \
+        --segment-bars 1 2 4 8 --bin-fractions 0.25 0.5 0.25
     python speed_to_dawproject.py /mnt/d/N52/N52_speed.py --tempo 96 \
         --segment-bars 4 --bin-fractions 0.25 0.5 0.25 \
         --midi-in /mnt/d/N52/test.mid --grid 1/16
@@ -302,12 +312,14 @@ def build_binned_series(speed, fps, segment_length, fractions):
     })
 
 
-def binned_tag(segment_bars, segment_beats, fractions, lead_ms):
-    """Filename tag encoding the binning settings, e.g. s4bar_b50-20-30_lead10ms."""
-    size = (f"s{segment_bars:g}bar" if segment_bars is not None
-            else f"s{segment_beats:g}beat")
+def binned_tag(sizes, unit, fractions, lead_ms):
+    """Filename tag encoding the binning settings, e.g. s4bar_b50-20-30_lead10ms.
+
+    Several segment sizes are joined with hyphens: s1-2-4-8bar_....
+    """
+    size = "-".join(f"{s:g}" for s in sizes) + ("bar" if unit == "bars" else "beat")
     shares = "-".join(f"{100 * f:g}" for f in fractions)
-    return f"{size}_b{shares}_lead{lead_ms:g}ms"
+    return f"s{size}_b{shares}_lead{lead_ms:g}ms"
 
 
 def read_notes(track):
@@ -357,12 +369,13 @@ def build_track(name, notes, other):
     return track
 
 
-def write_binned_midi(args, values, numerator, denominator, segment_quarters,
-                      duration, output_path):
+def write_binned_midi(args, blocks, numerator, denominator, duration, output_path):
     """Split each track of --midi-in into one track per bin track.
 
-    A note goes on the bin tracks that are on in its segment and is never
-    moved or shortened, so it rings to its natural end. Its segment is
+    `blocks` holds one (values, segment_quarters) pair per segment size:
+    the per-segment bin-track values and the segment length in quarter
+    notes. A note goes on the bin tracks that are on in its segment and is
+    never moved or shortened, so it rings to its natural end. Its segment is
     decided by its start snapped to the nearest --grid step, so a note
     played up to half a step early or late counts as being on the bar line.
     Notes starting after the video ends are dropped. Tracks with no notes
@@ -391,13 +404,12 @@ def write_binned_midi(args, values, numerator, denominator, segment_quarters,
 
     grid_numerator, grid_denominator = (int(x) for x in args.grid.split("/"))
     grid = quarter * 4 * grid_numerator / grid_denominator
-    segment_ticks = quarter * segment_quarters
     seconds_per_tick = 60.0 / args.tempo / quarter
 
     output = mido.MidiFile(type=1, ticks_per_beat=quarter)
     output.tracks.append(conductor)
-    print(f"MIDI: {args.midi_in}, grid {args.grid} = {grid:g} ticks, "
-          f"segment = {segment_ticks:g} ticks")
+    print(f"MIDI: {args.midi_in}, grid {args.grid} = {grid:g} ticks, segments = "
+          f"{[quarter * q for _, q in blocks]} ticks")
     sources = []
     for track in source.tracks[1:]:
         notes, other = read_notes(track)
@@ -410,30 +422,68 @@ def write_binned_midi(args, values, numerator, denominator, segment_quarters,
         name = track.name
         starts = np.array([n[0] for n in notes])
         snapped = np.floor(starts / grid + 0.5) * grid
-        segment = np.floor(snapped / segment_ticks).astype(int)
         in_video = starts * seconds_per_tick < duration
         print(f"  {name}: {total} notes, "
               f"{int(np.sum(~in_video))} after the video and {zero_length} "
               f"zero-length dropped, "
               f"{int(np.sum(snapped != starts))} off the grid")
-        sources.append((name, notes, other, segment, in_video))
+        sources.append((name, notes, other, snapped, in_video))
 
-    # Tracks sharing a partition stay together: bin tracks in the order of
-    # values' columns, and within each every source track in file order.
-    for column in values.columns:
-        for name, notes, other, segment, in_video in sources:
-            on = np.zeros(len(notes), dtype=bool)
-            on[in_video] = values[column].to_numpy()[segment[in_video]] == BIN_ON
-            output.tracks.append(build_track(
-                f"{name} {column}", [n for n, keep in zip(notes, on) if keep],
-                other))
+    # Tracks sharing a partition stay together: segment sizes in order, bin
+    # tracks in the order of values' columns, and within each every source
+    # track in file order.
+    for values, segment_quarters in blocks:
+        segment_ticks = quarter * segment_quarters
+        for column in values.columns:
+            for name, notes, other, snapped, in_video in sources:
+                segment = np.floor(snapped / segment_ticks).astype(int)
+                on = np.zeros(len(notes), dtype=bool)
+                on[in_video] = values[column].to_numpy()[segment[in_video]] == BIN_ON
+                output.tracks.append(build_track(
+                    f"{name} {column}", [n for n, keep in zip(notes, on) if keep],
+                    other))
 
     output.save(output_path)
     print(f"Wrote {output_path} ({len(output.tracks) - 1} tracks)")
 
 
+def bin_track_values(segments, fractions, label):
+    """Per-segment values of one segment size's bin tracks, in track order.
+
+    Each bin track (" o") has a complement (" i"), silent exactly when the
+    bin is on. Order: every " o" track before every " i" track, then the
+    plain set before inv, then bin number.
+    """
+    # Redundant sets are not written. With two bins, a bin's complement is
+    # exactly the other bin of the same set, so the " i" tracks would only
+    # duplicate " o" tracks. With palindromic fractions (e.g. 0.4 0.2 0.4),
+    # bin_counts splits symmetrically, so inv bin k mirrors bin K-1-k and the
+    # inv set is dropped. Ties between equal segment medians, or an even
+    # number of bins with an odd number of segments, can leave the mirror
+    # off by a segment.
+    write_complements = len(fractions) > 2
+    palindromic = np.allclose(fractions, fractions[::-1], rtol=0.0, atol=1e-6)
+    sets = [(label, "bin")]
+    if not palindromic:
+        short, size = label.split(" ")
+        sets.append((f"{short} inv {size}", "inverted_bin"))
+    originals, complements = {}, {}
+    for set_label, bin_column in sets:
+        for k, fraction in enumerate(fractions):
+            on = segments[bin_column].to_numpy() == k
+            name = f"{set_label} B{k} {round(100 * fraction)}%"
+            originals[f"{name} o"] = np.where(on, BIN_ON, BIN_OFF)
+            if write_complements:
+                complements[f"{name} i"] = np.where(on, BIN_OFF, BIN_ON)
+    return pd.DataFrame(originals | complements)
+
+
 def write_binned(args, speed, quantity, numerator, denominator):
-    """Write the bar-quantized binned .dawproject and its segments CSV."""
+    """Write the bar-quantized binned .dawproject and its segments CSV.
+
+    Every segment size given goes into the one file, each size's tracks
+    together, in the order the sizes were given.
+    """
     fractions = args.bin_fractions
     if any(f <= 0 for f in fractions):
         raise ValueError(f"--bin-fractions must all be > 0, got {fractions}")
@@ -448,77 +498,77 @@ def write_binned(args, speed, quantity, numerator, denominator):
     if args.interpolation != DEFAULT_INTERPOLATION:
         raise ValueError("--interpolation does not apply in binned mode; "
                          "binned changes are always written as 1-tick steps")
-    size = args.segment_bars if args.segment_bars is not None else args.segment_beats
-    if size <= 0:
-        raise ValueError(f"segment length must be > 0, got {size}")
+    in_bars = args.segment_bars is not None
+    sizes = args.segment_bars if in_bars else args.segment_beats
+    unit = "bars" if in_bars else "beats"
+    if any(size <= 0 for size in sizes):
+        raise ValueError(f"segment lengths must be > 0, got {sizes}")
+    if len(set(sizes)) != len(sizes):
+        raise ValueError(f"segment lengths must be distinct, got {sizes}")
 
-    segment_length = segment_seconds(
-        args.segment_bars, args.segment_beats, args.tempo, numerator, denominator)
     lead = args.lead_ms / 1000.0
     step = 60.0 / args.tempo / TICKS_PER_QUARTER
-    # Each step starts one tick before its change time, and the first
-    # step must still come after time 0.
-    if not 0.0 <= lead < segment_length - step:
-        raise ValueError(
-            f"--lead-ms must be in [0, segment length - 1 tick = "
-            f"{1000 * (segment_length - step):g} ms), "
-            f"got {args.lead_ms:g}")
-
-    segments = build_binned_series(speed, args.fps, segment_length, fractions)
-
-    # The first value starts at 0; every later change leads its bar line.
-    change = segments["start_seconds"] - lead
-    change.iloc[0] = 0.0
-    segments.insert(2, "change_seconds", change)
-
-    # Each bin track (" o") is followed by its complement (" i"), which is
-    # silent exactly when the bin is on. Names are kept short for Cubase's
-    # track list: "Sp 4 B0 50% o" is speed, 4-bar segments, bin 0 holding
-    # 50% of them. A segment given in beats reads "4bt" instead of "4".
     short = QUANTITY_ABBREVIATION[quantity]
-    segment_label = (f"{args.segment_bars:g}" if args.segment_bars is not None
-                     else f"{args.segment_beats:g}bt")
-    # Redundant sets are not written. With two bins, a bin's complement is
-    # exactly the other bin of the same set, so the " i" tracks would only
-    # duplicate " o" tracks. With palindromic fractions (e.g. 0.4 0.2 0.4),
-    # bin_counts splits symmetrically, so inv bin k mirrors bin K-1-k and the
-    # inv set is dropped. Ties between equal segment medians, or an even
-    # number of bins with an odd number of segments, can leave the mirror
-    # off by a segment.
-    write_complements = len(fractions) > 2
-    palindromic = np.allclose(fractions, fractions[::-1], rtol=0.0, atol=1e-6)
-    sets = [(f"{short} {segment_label}", "bin")]
-    if not palindromic:
-        sets.append((f"{short} inv {segment_label}", "inverted_bin"))
-    # Track order, used by both the .dawproject and the --midi-in output:
-    # every " o" track before every " i" track, then the plain set before
-    # inv, then bin number.
-    originals, complements = {}, {}
-    for label, bin_column in sets:
-        for k, fraction in enumerate(fractions):
-            on = segments[bin_column].to_numpy() == k
-            name = f"{label} B{k} {round(100 * fraction)}%"
-            originals[f"{name} o"] = np.where(on, BIN_ON, BIN_OFF)
-            if write_complements:
-                complements[f"{name} i"] = np.where(on, BIN_OFF, BIN_ON)
-    values = pd.DataFrame(originals | complements)
-    columns = list(values.columns)
+
+    # One block per segment size: its segments table, its bin-track values
+    # (one row per segment) and its segment length.
+    blocks = []
+    for size in sizes:
+        segment_length = segment_seconds(
+            size if in_bars else None, None if in_bars else size,
+            args.tempo, numerator, denominator)
+        # Each step starts one tick before its change time, and the first
+        # step must still come after time 0.
+        if not 0.0 <= lead < segment_length - step:
+            raise ValueError(
+                f"--lead-ms must be in [0, segment length - 1 tick = "
+                f"{1000 * (segment_length - step):g} ms) for {size:g} {unit}, "
+                f"got {args.lead_ms:g}")
+        segments = build_binned_series(speed, args.fps, segment_length, fractions)
+        # The first value starts at 0; every later change leads its bar line.
+        change = segments["start_seconds"] - lead
+        change.iloc[0] = 0.0
+        segments.insert(2, "change_seconds", change)
+        # Names are kept short for Cubase's track list: "Sp 4 B0 50% o" is
+        # speed, 4-bar segments, bin 0 holding 50% of them. A segment given
+        # in beats reads "4bt" instead of "4".
+        label = f"{short} {size:g}" if in_bars else f"{short} {size:g}bt"
+        values = bin_track_values(segments, fractions, label)
+        blocks.append((size, segment_length, segments, values))
+
+    # One point list shared by every track: value at time 0, then for each
+    # change time of any size a point one tick before it and one at it.
+    # A track whose own segment does not change there gets two equal points.
+    # Change times are compared rounded to 1 ns, so a bar line reached by
+    # different sizes through different float products counts as one time.
+    def rounded(t):
+        return np.round(np.asarray(t, dtype=float), 9)
+    changes = np.unique(np.concatenate(
+        [rounded(segments["change_seconds"].to_numpy()[1:])
+         for _, _, segments, _ in blocks]))
+    point_times = np.concatenate(
+        [[0.0], np.column_stack([changes - step, changes]).ravel()])
+    if np.any(np.diff(point_times) <= 0):
+        raise ValueError(
+            "change times of different segment sizes fall within one tick of "
+            "each other, so their steps would overlap")
+    columns, value_blocks = [], []
+    for _, _, segments, values in blocks:
+        own = rounded(segments["change_seconds"].to_numpy())
+        # Segment in force just before each change time, and from it on.
+        before = np.searchsorted(own, changes, side="left") - 1
+        after = np.searchsorted(own, changes, side="right") - 1
+        point_segment = np.concatenate(
+            [[0], np.column_stack([before, after]).ravel()])
+        value_blocks.append(values.iloc[point_segment].reset_index(drop=True))
+        columns.extend(values.columns)
+    if len(set(columns)) != len(columns):
+        raise ValueError("duplicate track names across segment sizes")
     if len(columns) > DEFAULT_MAX_COLUMNS:
         raise ValueError(f"{len(columns)} columns exceeds {DEFAULT_MAX_COLUMNS}")
+    point_values = pd.concat(value_blocks, axis=1)
 
-    # Point list: segment 0's value at time 0, then for each later segment
-    # the previous segment's value one tick before its change time and
-    # its own value at the change time.
-    later = segments["change_seconds"].to_numpy()[1:]
-    point_times = np.concatenate(
-        [[0.0], np.column_stack([later - step, later]).ravel()])
-    n_segments = len(segments)
-    point_segment = np.concatenate(
-        [[0], np.column_stack([np.arange(n_segments - 1),
-                               np.arange(1, n_segments)]).ravel()])
-    point_values = values.iloc[point_segment].reset_index(drop=True)
-
-    tag = binned_tag(args.segment_bars, args.segment_beats, fractions, args.lead_ms)
+    tag = binned_tag(sizes, unit, fractions, args.lead_ms)
     stem = output_stem(args)
     output_path = args.output or os.path.join(
         "data", "output", f"{stem}_{tag}.dawproject")
@@ -533,25 +583,31 @@ def write_binned(args, speed, quantity, numerator, denominator):
         os.path.splitext(os.path.basename(output_path))[0],
         f"Binned {quantity.lower()} automation from "
         f"{os.path.basename(args.input_file)}")
-    segments.to_csv(segments_csv, index=False)
+    size_column = f"segment_{unit}"
+    pd.concat([segments.assign(**{size_column: size})
+               [[size_column] + list(segments.columns)]
+               for size, _, segments, _ in blocks]).to_csv(segments_csv, index=False)
     print(f"Wrote {segments_csv}")
     if args.midi_in is not None:
         midi_stem = os.path.splitext(os.path.basename(args.midi_in))[0]
         write_binned_midi(
-            args, values, numerator, denominator,
-            segment_length * args.tempo / 60.0, len(speed) / args.fps,
+            args, [(values, segment_length * args.tempo / 60.0)
+                   for _, segment_length, _, values in blocks],
+            numerator, denominator, len(speed) / args.fps,
             os.path.join(os.path.dirname(output_path),
                          f"{midi_stem}_{stem}_{tag}.mid"))
 
-    print(f"  Segment: {size:g} {'bars' if args.segment_bars is not None else 'beats'}"
-          f" = {segment_length:.6f} s at {args.tempo:g} bpm, "
-          f"{numerator}/{denominator}; lead {args.lead_ms:g} ms")
-    print(f"  {len(segments)} segments "
-          f"(last holds {segments['frames'].iloc[-1]} frames)")
-    counts = segments["bin"].value_counts().sort_index()
-    for k in range(len(fractions)):
-        print(f"  Bin {k}: {counts[k]} segments "
-              f"({counts[k] / len(segments):.3f}, asked {fractions[k]:g})")
+    for size, segment_length, segments, values in blocks:
+        print(f"  Segment: {size:g} {unit} = {segment_length:.6f} s at "
+              f"{args.tempo:g} bpm, {numerator}/{denominator}; "
+              f"lead {args.lead_ms:g} ms")
+        print(f"    {len(segments)} segments "
+              f"(last holds {segments['frames'].iloc[-1]} frames), "
+              f"{len(values.columns)} tracks")
+        counts = segments["bin"].value_counts().sort_index()
+        for k in range(len(fractions)):
+            print(f"    Bin {k}: {counts[k]} segments "
+                  f"({counts[k] / len(segments):.3f}, asked {fractions[k]:g})")
     print(f"  {len(columns)} audio tracks, {len(point_times)} points each "
           f"(1-tick steps of {1000 * step:.3f} ms)")
     print("Import in Cubase with File > Import > DAWproject.")
@@ -609,12 +665,13 @@ def main():
         help="interpolation written on each point (default: %(default)s)")
     segment = parser.add_mutually_exclusive_group()
     segment.add_argument(
-        "--segment-bars", type=float,
+        "--segment-bars", type=float, nargs="+",
         help="binned mode: segment length in bars at the constant --tempo "
-             "and --time-signature")
+             "and --time-signature. Several lengths (e.g. 1 2 4 8) all go "
+             "into one file, each length's tracks together")
     segment.add_argument(
-        "--segment-beats", type=float,
-        help="binned mode: segment length in beats (1/denominator notes)")
+        "--segment-beats", type=float, nargs="+",
+        help="binned mode: segment length(s) in beats (1/denominator notes)")
     parser.add_argument(
         "--bin-fractions", type=float, nargs="+",
         help="binned mode: fraction of segments in each bin, slowest first; "

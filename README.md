@@ -2217,16 +2217,15 @@ for NC in 40:0.4 10:0.1 025:0.025; do      # output suffix : clip fraction
     python speed_to_dawproject.py data/input/${PIECE}_speed.py --tempo $TEMPO --time-signature $TS \
         --clip-fraction ${NC#*:} -o data/output/${PIECE}_speed_${NC%%:*}.dawproject
 done
-for B in 1 2 4 8; do
-    python speed_to_dawproject.py data/input/${PIECE}_speed.py --tempo $TEMPO --time-signature $TS \
-        --segment-bars $B --bin-fractions 0.25 0.5 0.25
-done
+python speed_to_dawproject.py data/input/${PIECE}_speed.py --tempo $TEMPO --time-signature $TS \
+    --segment-bars 1 2 4 8 --bin-fractions 0.25 0.5 0.25
 ```
 
 This writes `<piece>_speed_40`, `_speed_10` and `_speed_025.dawproject` (the suffix is the clip
-fraction's digits after the decimal point) and
-`<piece>_speed_s{1,2,4,8}bar_b25-50-25_lead10ms.dawproject`, each binned file with a
-`_segments.csv`. Copy the `.dawproject` files into the piece's Cubase project folder (see
+fraction's digits after the decimal point) and one binned file,
+`<piece>_speed_s1-2-4-8bar_b25-50-25_lead10ms.dawproject`, holding the 1-, 2-, 4- and 8-bar
+tracks together (24 tracks), with a `_segments.csv`. (Until 2026-11-30 each segment length was a
+separate file.) Copy the `.dawproject` files into the piece's Cubase project folder (see
 `CLAUDE.md` for where that is on each machine); the CSVs are records only. 0.33 and 0.20 were
 tried on N56 and N57 and sounded nearly the same, which led to this set. The clip fraction must be
 below 0.5: at 0.5 both quantiles are the median, leaving nothing to scale.
@@ -2236,7 +2235,7 @@ below 0.5: at 0.5 both quantiles are the median, leaving nothing to scale.
 python speed_to_dawproject.py <input_file> [-o OUTPUT] [--fps 30] [--tempo 120]
        [--time-signature 4/4] [--every-nth-frame 1] [--clip-fraction 0]
        [--interpolation linear]
-       [--segment-bars N | --segment-beats N --bin-fractions F0 F1 ... [--lead-ms 10]]
+       [--segment-bars N [N ...] | --segment-beats N [N ...] --bin-fractions F0 F1 ... [--lead-ms 10]]
 ```
 
 **Arguments**:
@@ -2341,8 +2340,18 @@ one set, exactly one is on at any time.
 before `inv`, and then the tracks run in bin order: `B0 o`, `B1 o`, `B2 o`, `inv B0 o`, …, `B0 i`, …
 The `--midi-in` output uses the same order, with each bin track's source tracks kept together.
 
-- `--segment-bars N` / `--segment-beats N` - Segment length. A beat is a 1/denominator note and
-  the tempo counts quarter notes. The project tempo must match, or the steps miss the bar lines
+**Several segment lengths in one file:** `--segment-bars 1 2 4 8` writes every length into one
+`.dawproject`, each length's block of tracks (ordered as above) in the order the lengths were
+given: `Sp 1 B0 25% o`, …, `Sp 1 B2 25% i`, `Sp 2 B0 25% o`, … All tracks share one point list
+with a step at every change time of any length, so a track carries pairs of equal points where
+only another length changes; the curves are identical to those of separate files. The tag joins
+the lengths (`s1-2-4-8bar_b25-50-25_lead10ms`), the segments CSV gains a leading `segment_bars`
+(or `segment_beats`) column with one block of rows per length, and the `--midi-in` output holds
+every length's tracks in the same order.
+
+- `--segment-bars N [N ...]` / `--segment-beats N [N ...]` - Segment length(s). A beat is a
+  1/denominator note and the tempo counts quarter notes. The project tempo must match, or the steps
+  miss the bar lines
 - `--bin-fractions F0 F1 ...` - Fraction of segments per bin, slowest first; each > 0, summing to 1
 - `--lead-ms` - How far before each bar line a change sits, so Cubase's de-click ramp has finished
   when a note starting on the bar sounds. The first segment starts at 0 (default 10)
