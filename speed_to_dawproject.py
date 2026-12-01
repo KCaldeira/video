@@ -25,6 +25,13 @@ A brief extreme -- such as a slow-down at the very end -- then no longer
 squashes the rest of the curve into a sliver of the range. On the
 percentile track this maps percentile F to 0 and 1-F to 1.
 
+Several clip fractions (--clip-fraction 0.4 0.1 0.025) all go into one file,
+each fraction's tracks together in the order given. Each track name then
+starts with the fraction's tag, the digits after the decimal point padded to
+two ("40 Speed", "10 Speed", "025 Speed"), so Cubase's short track-name
+display shows it, and the default output name joins the tags:
+N61_speed_40-10-025.dawproject. With one fraction the names have no tag.
+
 If the input filename contains "rot" the tracks are labelled "Rotation"
 instead of "Speed", and the values are used as they are, not inverted:
 rotation is signed, so it has no meaningful reciprocal. The sign convention
@@ -218,6 +225,12 @@ def build_series(speed, quantity, clip_fraction, include_inverse=True):
         f"Inverse {quantity} Inverted": 1.0 - inverse,
         f"{quantity} Percentile Inverted": 1.0 - percentile,
     }
+
+
+def clip_tag(clip_fraction):
+    """Digits after the decimal point, padded to two: 0.4 -> "40", 0.025 -> "025"."""
+    digits = f"{clip_fraction:.10f}".split(".")[1].rstrip("0")
+    return digits.ljust(2, "0")
 
 
 def output_stem(args):
@@ -491,7 +504,7 @@ def write_binned(args, speed, quantity, numerator, denominator):
         raise ValueError(
             f"--bin-fractions must sum to 1, got {fractions} "
             f"(sum {sum(fractions):g})")
-    if args.clip_fraction != DEFAULT_CLIP_FRACTION:
+    if args.clip_fraction != [DEFAULT_CLIP_FRACTION]:
         raise ValueError("--clip-fraction does not apply in binned mode")
     if args.every_nth_frame != DEFAULT_EVERY_NTH_FRAME:
         raise ValueError("--every-nth-frame does not apply in binned mode")
@@ -653,13 +666,16 @@ def main():
         help="keep only every Nth frame, to thin the automation. 1 keeps the "
              "full per-frame resolution (default: %(default)s)")
     parser.add_argument(
-        "--clip-fraction", type=float, default=DEFAULT_CLIP_FRACTION,
+        "--clip-fraction", type=float, nargs="+",
+        default=[DEFAULT_CLIP_FRACTION],
         help="fraction of each tail to clip before scaling each track to "
              "0-1: 0.05 maps the 5th and 95th percentiles "
              "to 0 and 1 and clips everything beyond them, so a brief "
              "extreme cannot squash the rest of the curve. 0 uses the true "
              "min and max. On the percentile tracks, percentile 0.05 "
-             "maps to 0 and 0.95 to 1 (default: %(default)s)")
+             "maps to 0 and 0.95 to 1. Several fractions (e.g. 0.4 0.1 "
+             "0.025) all go into one file, each fraction's tracks together, "
+             "names prefixed by its tag (default: %(default)s)")
     parser.add_argument(
         "--interpolation", default=DEFAULT_INTERPOLATION,
         help="interpolation written on each point (default: %(default)s)")
@@ -734,17 +750,27 @@ def main():
     if binned:
         return write_binned(args, speed, quantity, numerator, denominator)
 
-    if not 0.0 <= args.clip_fraction < 0.5:
-        raise ValueError(
-            f"--clip-fraction must be in [0, 0.5), got {args.clip_fraction}")
+    for clip_fraction in args.clip_fraction:
+        if not 0.0 <= clip_fraction < 0.5:
+            raise ValueError(
+                f"--clip-fraction must be in [0, 0.5), got {clip_fraction}")
+    tags = [clip_tag(f) for f in args.clip_fraction]
+    if len(set(tags)) != len(tags):
+        raise ValueError(f"--clip-fraction values repeat: {args.clip_fraction}")
     if args.every_nth_frame < 1:
         raise ValueError(
             f"--every-nth-frame must be at least 1, got {args.every_nth_frame}")
 
     # Derive from the full series, then thin, so that the percentile ranks and
     # the 0-1 scaling reflect every frame rather than only the kept ones.
-    series = build_series(speed, quantity, args.clip_fraction,
-                          include_inverse=args.rotation == "signed")
+    several = len(args.clip_fraction) > 1
+    series = {}
+    for clip_fraction, tag in zip(args.clip_fraction, tags):
+        print(f"Clip fraction {clip_fraction:g}:")
+        for name, value in build_series(
+                speed, quantity, clip_fraction,
+                include_inverse=args.rotation == "signed").items():
+            series[f"{tag} {name}" if several else name] = value
     frames = np.arange(len(speed))[::args.every_nth_frame]
     values = pd.DataFrame({k: v[::args.every_nth_frame] for k, v in series.items()})
     times = frames / args.fps
@@ -753,8 +779,9 @@ def main():
     if len(columns) > DEFAULT_MAX_COLUMNS:
         raise ValueError(f"{len(columns)} columns exceeds {DEFAULT_MAX_COLUMNS}")
 
+    stem = output_stem(args) + (f"_{'-'.join(tags)}" if several else "")
     output_path = args.output or os.path.join(
-        "data", "output", output_stem(args) + ".dawproject")
+        "data", "output", stem + ".dawproject")
 
     project_xml = serialize(build_project_xml(
         times, columns, values, args.tempo, [numerator, denominator],
@@ -767,8 +794,8 @@ def main():
 
     print(f"  {len(columns)} audio tracks, {len(times)} points each")
     print(f"  Time range: 0.000 to {times[-1]:.3f} seconds")
-    print(f"  Clip fraction: {args.clip_fraction:g} of each tail "
-          f"(all tracks)")
+    print(f"  Clip fraction(s): "
+          f"{', '.join(f'{f:g}' for f in args.clip_fraction)} of each tail")
     print(f"  Transport: {args.tempo:g} bpm, time signature "
           f"{numerator}/{denominator}")
     print("Import in Cubase with File > Import > DAWproject.")

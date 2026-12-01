@@ -2205,27 +2205,27 @@ slow). This script takes speed as `1/value` before deriving anything, so its tra
 correct. `speed_to_cc.py` does not invert, so its `Speed` and `Inverse Speed` tracks are the other
 way round. Any value `<= 0` in an inverse-speed file is an error.
 
-**Standard set for a new piece**: three continuous files at clip fractions 0.4, 0.1 and 0.025
-(evenly spaced by a factor of 4, from nearly on/off to smooth), plus binned files at
+**Standard set for a new piece**: one continuous file at clip fractions 0.4, 0.1 and 0.025
+(evenly spaced by a factor of 4, from nearly on/off to smooth), plus one binned file at
 `0.25 0.5 0.25` with 1-, 2-, 4- and 8-bar segments. Take the tempo and time signature from the
 piece's `json/<piece>_dawproject.json`. Set the first two lines, then run the loops from the repo
 root:
 
 ```bash
 PIECE=N57; TEMPO=96; TS=4/4
-for NC in 40:0.4 10:0.1 025:0.025; do      # output suffix : clip fraction
-    python speed_to_dawproject.py data/input/${PIECE}_speed.py --tempo $TEMPO --time-signature $TS \
-        --clip-fraction ${NC#*:} -o data/output/${PIECE}_speed_${NC%%:*}.dawproject
-done
+python speed_to_dawproject.py data/input/${PIECE}_speed.py --tempo $TEMPO --time-signature $TS \
+    --clip-fraction 0.4 0.1 0.025
 python speed_to_dawproject.py data/input/${PIECE}_speed.py --tempo $TEMPO --time-signature $TS \
     --segment-bars 1 2 4 8 --bin-fractions 0.25 0.5 0.25
 ```
 
-This writes `<piece>_speed_40`, `_speed_10` and `_speed_025.dawproject` (the suffix is the clip
-fraction's digits after the decimal point) and one binned file,
+This writes one continuous file, `<piece>_speed_40-10-025.dawproject`, holding all three clip
+fractions' tracks (18 tracks; each name starts with its fraction's tag, the digits after the
+decimal point padded to two: `40 Speed`, `10 Speed`, `025 Speed`), and one binned file,
 `<piece>_speed_s1-2-4-8bar_b25-50-25_lead10ms.dawproject`, holding the 1-, 2-, 4- and 8-bar
 tracks together (24 tracks), with a `_segments.csv`. (Until 2026-11-30 each segment length was a
-separate file.) Copy the `.dawproject` files into the piece's Cubase project folder (see
+separate file, and until 2026-12-01 each clip fraction was a separate `_speed_40`, `_speed_10`
+and `_speed_025.dawproject`.) Copy the `.dawproject` files into the piece's Cubase project folder (see
 `CLAUDE.md` for where that is on each machine); the CSVs are records only. 0.33 and 0.20 were
 tried on N56 and N57 and sounded nearly the same, which led to this set. The clip fraction must be
 below 0.5: at 0.5 both quantiles are the median, leaving nothing to scale.
@@ -2233,7 +2233,7 @@ below 0.5: at 0.5 both quantiles are the median, leaving nothing to scale.
 **Usage**:
 ```bash
 python speed_to_dawproject.py <input_file> [-o OUTPUT] [--fps 30] [--tempo 120]
-       [--time-signature 4/4] [--every-nth-frame 1] [--clip-fraction 0]
+       [--time-signature 4/4] [--every-nth-frame 1] [--clip-fraction F [F ...]]
        [--interpolation linear]
        [--segment-bars N [N ...] | --segment-beats N [N ...] --bin-fractions F0 F1 ... [--lead-ms 10]]
 ```
@@ -2252,7 +2252,11 @@ python speed_to_dawproject.py <input_file> [-o OUTPUT] [--fps 30] [--tempo 120]
   `0.05` maps the 5th and 95th percentiles to 0 and 1 and clips everything beyond them, so a brief
   extreme (N50's slow-down over its last 12 s) cannot squash the rest of the curve into a sliver
   of the range. `0` uses the true min and max. Must be in `[0, 0.5)`. It applies to the percentile
-  tracks too: percentile 0.05 maps to 0 and 0.95 to 1, with the tails clipped (default 0)
+  tracks too: percentile 0.05 maps to 0 and 0.95 to 1, with the tails clipped (default 0).
+  Several fractions all go into one file, each fraction's tracks together in the order given,
+  with names prefixed by its tag (`40 Speed Percentile`) and the tags joined in the default output
+  name (`N61_speed_40-10-025.dawproject`). With one fraction the names and default output name
+  carry no tag, as before
 - `--interpolation` - Interpolation written on each point (default `linear`)
 
 **Output Tracks** (each scaled independently to 0-1, written as linear gain: 0 = -inf dB, 1 = 0 dB):

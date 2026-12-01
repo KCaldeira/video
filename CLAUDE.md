@@ -163,22 +163,25 @@ python run_video_processing.py config.json
 Standard set for a new piece, with tempo and time signature from that piece's
 `json/<piece>_dawproject.json`:
 ```bash
-# Continuous: clip fractions 0.4, 0.1 and 0.025 (evenly spaced by a factor of 4)
+# Continuous: clip fractions 0.4, 0.1 and 0.025 (evenly spaced by a factor of 4), all in ONE
+# file (default name N57_speed_40-10-025.dawproject); since 2026-12-01, not three files
 python speed_to_dawproject.py data/input/N57_speed.py --tempo 96 --time-signature 4/4 \
-    --clip-fraction 0.4 -o data/output/N57_speed_40.dawproject      # also 0.1 -> _10, 0.025 -> _025
+    --clip-fraction 0.4 0.1 0.025
 # Binned: 0.25 0.5 0.25 at 1, 2, 4 and 8 bars, all in ONE file (default name
 # N57_speed_s1-2-4-8bar_b25-50-25_lead10ms.dawproject); since 2026-11-30, not four files
 python speed_to_dawproject.py data/input/N57_speed.py --tempo 96 --time-signature 4/4 \
     --segment-bars 1 2 4 8 --bin-fractions 0.25 0.5 0.25
 ```
-The `_speed_NN` suffix is the clip fraction's digits after the decimal point.
+The clip tag (`40`, `10`, `025`) is the fraction's digits after the decimal point,
+padded to two; in the combined file it starts each track name.
 0.33 and 0.20 sounded nearly the same; the clip fraction must be below 0.5
 (set 2026-11-15, on N56/N57). Copy the `.dawproject` files, not the
 `_segments.csv` files, into the piece's Cubase project folder.
 
 A `<piece>_rot.py` file gets the same standard set three times, with
 `--rotation abs`, `ccw` and `cw` (abs(rot), max(0,rot), max(0,-rot)), named
-`N58_rot_ccw_40.dawproject` etc. (first done on N58, 2026-11-21). Degenerate
+`N58_rot_ccw_40-10-025.dawproject` etc. (first done on N58, 2026-11-21, as
+separate `_40`/`_10`/`_025` files). Degenerate
 output for a rarely used direction is acceptable; see README.
 
 **Since N58/N59 (2026-11-21), inputs stay in the Cubase project folder**
